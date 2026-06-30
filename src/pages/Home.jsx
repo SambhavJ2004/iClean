@@ -284,6 +284,9 @@ export default function Home() {
     }
     if (selectedStatus !== 'All') {
       result = result.filter((issue) => issue.status === selectedStatus)
+    } else {
+      // Hide resolved issues everywhere except the explicit "Resolved" filter.
+      result = result.filter((issue) => issue.status !== 'resolved')
     }
     if (searchQuery) {
       const q = searchQuery.toLowerCase()

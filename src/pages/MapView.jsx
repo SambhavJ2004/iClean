@@ -99,10 +99,11 @@ export default function MapView() {
   }, [])
 
   // Only show "fresh" issues: active ones always, reported ones only while
-  // verified or recent (<= 14 days).
+  // verified or recent (<= 14 days). Resolved issues are hidden from the map.
   const displayIssues = issues.filter((issue) => {
     if (issue.location?.lat == null || issue.location?.lng == null) return false
-    if (['verified', 'in_progress', 'resolved'].includes(issue.status)) {
+    if (issue.status === 'resolved') return false
+    if (['verified', 'in_progress'].includes(issue.status)) {
       return true
     }
     if (issue.status === 'reported') {
@@ -174,8 +175,8 @@ export default function MapView() {
             size="small"
             onChange={(e, val) => val && setSelectedStatus(val)}
           >
-            <ToggleButton value="All">All ({issues.length})</ToggleButton>
-            {['reported', 'verified', 'in_progress', 'resolved'].map(
+            <ToggleButton value="All">All ({displayIssues.length})</ToggleButton>
+            {['reported', 'verified', 'in_progress'].map(
               (status) => (
                 <ToggleButton key={status} value={status}>
                   <Box
@@ -232,7 +233,7 @@ export default function MapView() {
           sx={{ px: 2, py: 1, bgcolor: 'grey.50' }}
           flexWrap="wrap"
         >
-          {['reported', 'verified', 'in_progress', 'resolved'].map((status) => (
+          {['reported', 'verified', 'in_progress'].map((status) => (
             <Box
               key={status}
               sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}

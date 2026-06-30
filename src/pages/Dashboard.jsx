@@ -76,6 +76,37 @@ const STATUS_CHIP_COLORS = {
   resolved: 'success',
 }
 
+const RADIAN = Math.PI / 180
+
+// Renders the slice percentage centered inside the slice in white. Slices too
+// thin to fit a label (< 8%) are left unlabeled to avoid overlap/clutter.
+function renderSliceLabel({
+  cx,
+  cy,
+  midAngle,
+  innerRadius,
+  outerRadius,
+  percent,
+}) {
+  if (percent < 0.08) return null
+  const radius = innerRadius + (outerRadius - innerRadius) * 0.5
+  const x = cx + radius * Math.cos(-midAngle * RADIAN)
+  const y = cy + radius * Math.sin(-midAngle * RADIAN)
+  return (
+    <text
+      x={x}
+      y={y}
+      fill="#fff"
+      textAnchor="middle"
+      dominantBaseline="central"
+      fontSize={13}
+      fontWeight={600}
+    >
+      {`${(percent * 100).toFixed(0)}%`}
+    </text>
+  )
+}
+
 function timeAgo(timestamp) {
   if (!timestamp) return 'Just now'
   const date =
@@ -613,9 +644,7 @@ export default function Dashboard() {
                     outerRadius={75}
                     dataKey="value"
                     nameKey="name"
-                    label={({ percent, value }) =>
-                      value > 0 ? `${(percent * 100).toFixed(0)}%` : ''
-                    }
+                    label={renderSliceLabel}
                     labelLine={false}
                     minAngle={5}
                   >
@@ -895,10 +924,8 @@ export default function Dashboard() {
                 outerRadius={65}
                 dataKey="value"
                 nameKey="name"
-                label={({ name, percent, value }) =>
-                  value > 0 ? `${name} (${(percent * 100).toFixed(0)}%)` : ''
-                }
-                labelLine={true}
+                label={renderSliceLabel}
+                labelLine={false}
               >
                 {myCategoryData
                   .filter((d) => d.value > 0)
@@ -910,6 +937,7 @@ export default function Dashboard() {
                   ))}
               </Pie>
               <Tooltip />
+              <Legend iconType="circle" iconSize={10} />
             </PieChart>
           </ResponsiveContainer>
         </Paper>

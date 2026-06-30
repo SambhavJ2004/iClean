@@ -48,7 +48,13 @@ import {
 } from '../services/issueService'
 import { generateComplaint, verifyResolution } from '../services/gemini'
 import { uploadImage } from '../services/cloudinary'
-import { getDistanceKm } from '../utils/geo'
+import {
+  getDistanceKm,
+  getLivePosition,
+  VERIFY_RADIUS_KM,
+  RESOLVE_RADIUS_KM,
+  MAX_LOCATION_UNCERTAINTY_KM,
+} from '../utils/geo'
 
 const STATUS_STEPS = ['reported', 'verified', 'in_progress', 'resolved']
 const STATUS_LABELS = {
@@ -91,9 +97,10 @@ function timeAgo(timestamp) {
 export default function IssueDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
-  const { user, userRole, userLocation, locationRadius } = useAuth()
+  const { user, userRole, userLocation } = useAuth()
 
   const [issue, setIssue] = useState(null)
+  const [liveDistance, setLiveDistance] = useState(null)
   const [comments, setComments] = useState([])
   const [loading, setLoading] = useState(true)
   const [commenting, setCommenting] = useState(false)
@@ -139,6 +146,81 @@ export default function IssueDetail() {
     fetchData()
   }, [id])
 
+  // Read a fresh GPS fix once we know the issue's coordinates, so the proximity
+  // chip reflects where the user actually is now (not their cached sign-in spot).
+  useEffect(() => {
+    if (issue?.location?.lat == null || issue?.location?.lng == null) return
+    let cancelled = false
+    getLivePosition()
+      .then((pos) => {
+        if (cancelled) return
+        setLiveDistance(
+          getDistanceKm(
+            pos.lat,
+            pos.lng,
+            issue.location.lat,
+            issue.location.lng
+          )
+        )
+      })
+      .catch(() => {
+        // Permission denied / unavailable — fall back to cached location below.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [issue?.id, issue?.location?.lat, issue?.location?.lng])
+
+  // Confirms the user is physically within `thresholdKm` of the issue using a
+  // fresh GPS fix (not their cached sign-in location). Returns { ok, message }.
+  const checkProximity = async (thresholdKm, actionLabel) => {
+    if (issue?.location?.lat == null || issue?.location?.lng == null) {
+      return { ok: true } // issue has no coordinates — nothing to gate against
+    }
+
+    let pos
+    try {
+      pos = await getLivePosition()
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          'Location access is required to ' +
+          actionLabel +
+          '. Please allow location permission and try again.',
+      }
+    }
+
+    const accuracyKm = pos.accuracy / 1000
+    if (accuracyKm > MAX_LOCATION_UNCERTAINTY_KM) {
+      return {
+        ok: false,
+        message:
+          'Could not get a precise location. Enable GPS / precise location and try again.',
+      }
+    }
+
+    const distance = getDistanceKm(
+      pos.lat,
+      pos.lng,
+      issue.location.lat,
+      issue.location.lng
+    )
+    // Gate on the closest plausible true distance given GPS uncertainty, so a
+    // genuinely-nearby user with a fuzzy fix isn't wrongly blocked.
+    const effectiveDistance = Math.max(0, distance - accuracyKm)
+    if (effectiveDistance > thresholdKm) {
+      return {
+        ok: false,
+        message: `You are about ${distance.toFixed(
+          1
+        )}km from this issue. You must be within ${thresholdKm}km to ${actionLabel} it.`,
+      }
+    }
+
+    return { ok: true, distance }
+  }
+
   const handleVerify = async () => {
     if (!user) {
       showSnackbar('Please sign in to verify')
@@ -148,13 +230,19 @@ export default function IssueDetail() {
       showSnackbar('Already verified')
       return
     }
-    if (!isNearby) {
-      // Allow verification but flag it — don't block
-      // just proceed normally, badge will differentiate
-    }
+
     setVerifying(true)
+
+    const proximity = await checkProximity(VERIFY_RADIUS_KM, 'verify')
+    if (!proximity.ok) {
+      showSnackbar(proximity.message)
+      setVerifying(false)
+      return
+    }
+
     try {
-      await addVerification(issue.id, user.uid, isNearby)
+      // Gated on a live fix, so an accepted verification is genuinely nearby.
+      await addVerification(issue.id, user.uid, true)
       const newCount = (issue.verificationCount || 0) + 1
       let newStatus = issue.status
       if (newCount >= 3 && issue.status === 'reported') {
@@ -215,6 +303,13 @@ export default function IssueDetail() {
   }
 
   const handleStatusChange = async (newStatus) => {
+    // Status is forward-only: never allow moving back to an earlier state.
+    const currentIndex = STATUS_STEPS.indexOf(issue.status)
+    const targetIndex = STATUS_STEPS.indexOf(newStatus)
+    if (targetIndex <= currentIndex) {
+      showSnackbar('An issue cannot be moved back to a previous status')
+      return
+    }
     try {
       await updateIssueStatus(issue.id, newStatus)
       setIssue({ ...issue, status: newStatus })
@@ -253,6 +348,14 @@ export default function IssueDetail() {
   const handleVerifyAndResolve = async () => {
     try {
       setResolutionDialog((d) => ({ ...d, verifying: true, step: 'verifying' }))
+
+      // Enforce on-site proximity before doing any AI/upload work.
+      const proximity = await checkProximity(RESOLVE_RADIUS_KM, 'resolve')
+      if (!proximity.ok) {
+        setResolutionDialog((d) => ({ ...d, verifying: false, step: 'upload' }))
+        showSnackbar(proximity.message)
+        return
+      }
 
       // Read resolution image as base64
       const resolutionB64 = await new Promise((resolve, reject) => {
@@ -313,6 +416,11 @@ export default function IssueDetail() {
 
   const handleForceResolve = async () => {
     try {
+      const proximity = await checkProximity(RESOLVE_RADIUS_KM, 'resolve')
+      if (!proximity.ok) {
+        showSnackbar(proximity.message)
+        return
+      }
       const cloudinaryUrl = await uploadImage(resolutionDialog.imageFile)
       await resolveWithProof(issue.id, {
         imageUrl: cloudinaryUrl,
@@ -344,7 +452,7 @@ export default function IssueDetail() {
   const isReporter = user && issue?.reportedBy?.uid === user.uid
   const activeStep = STATUS_STEPS.indexOf(issue?.status || 'reported')
 
-  const distanceFromIssue =
+  const cachedDistance =
     userLocation && issue?.location?.lat
       ? getDistanceKm(
           userLocation.lat,
@@ -354,8 +462,12 @@ export default function IssueDetail() {
         )
       : null
 
+  // Prefer the live GPS fix; fall back to the cached sign-in location.
+  const distanceFromIssue =
+    liveDistance !== null ? liveDistance : cachedDistance
+
   const isNearby =
-    distanceFromIssue !== null ? distanceFromIssue <= locationRadius : true // if no location, don't restrict
+    distanceFromIssue !== null ? distanceFromIssue <= VERIFY_RADIUS_KM : true // if no location, don't restrict
 
   const nearbyVerificationCount = issue?.verifications
     ? Object.values(issue.verifications).filter((v) => v.isNearby).length
@@ -596,7 +708,7 @@ export default function IssueDetail() {
                   <Chip
                     label={`📍 ${distanceFromIssue.toFixed(
                       1
-                    )}km away — Outside your area`}
+                    )}km away — Too far to verify (within ${VERIFY_RADIUS_KM}km required)`}
                     size="small"
                     color="warning"
                     variant="outlined"
@@ -681,7 +793,7 @@ export default function IssueDetail() {
                     size="small"
                     variant={issue.status === status ? 'contained' : 'outlined'}
                     color={issue.status === status ? 'primary' : 'inherit'}
-                    disabled={issue.status === status}
+                    disabled={STATUS_STEPS.indexOf(status) <= activeStep}
                     onClick={() => handleStatusChange(status)}
                   >
                     {STATUS_LABELS[status]}
@@ -872,7 +984,9 @@ export default function IssueDetail() {
             <Stack spacing={2}>
               <Alert severity="info">
                 Upload a current photo of the location to verify the issue is
-                resolved. AI will compare it with the original report.
+                resolved. AI will compare it with the original report. You must
+                be within {RESOLVE_RADIUS_KM}km of the issue location to resolve
+                it.
               </Alert>
 
               <Box

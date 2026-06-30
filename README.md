@@ -45,7 +45,7 @@ Communities frequently face issues such as potholes, water leakages, damaged str
 | Backend / Database | Firebase Firestore (real-time) |
 | Authentication | Firebase Auth (Google Sign-In) |
 | Image Hosting | Cloudinary |
-| AI | Google Gemini API (gemini-2.5-flash) — Vision analysis, complaint generation, escalation letters, resolution verification, area insights |
+| AI | Google Gemini API (gemini-3.5-flash) — Vision analysis, complaint generation, escalation letters, resolution verification, area insights |
 | Maps | Leaflet + OpenStreetMap |
 | Charts | Recharts |
 | Hosting | Firebase Hosting |

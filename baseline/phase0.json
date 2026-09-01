@@ -1,0 +1,332 @@
+{
+  "phase": 0,
+  "subject": "iClean v1 — pre-migration baseline",
+  "generatedAt": "2026-09-01T14:48:56.634Z",
+  "generatedBy": "scripts/measure-baseline.js",
+  "assumptions": {
+    "syntheticUserAt": "city centre, coordinates copied from scripts/seed.js",
+    "radiusKm": 25,
+    "radiusRationale": "seed.js scatters issues within 18km of the city centre, which is inside the 25km default radius, so ground truth is cleanly \"every issue in that city\" with no boundary ambiguity between cities. Phase 3 must not change this without invalidating the comparison.",
+    "clientQuery": "issueService.subscribeToIssues — orderBy(createdAt, desc), limit(300), no geo predicate. Proximity is filtered in the browser afterwards via Haversine.",
+    "distanceMethod": "Haversine, earth radius 6371 km, matching src/utils/geo.js",
+    "timeDependence": "None. No metric in this file depends on the current date, so re-runs are directly comparable."
+  },
+  "excludedMetrics": {
+    "timeToFirstRender": "Deliberately not measured. A node timing has no relationship to time-to-render and would be a fake number in a file whose purpose is honest comparison. Do not add a node-derived latency figure here.",
+    "geminiClassification": "Deferred to phase 3, which pairs it with the labelled dataset. Measuring it now would score a model that phase 2 replaces."
+  },
+  "integrity": {
+    "totalIssues": 5001,
+    "seededIssues": 5000,
+    "nonSeededIssues": 1,
+    "missingCoords": 0,
+    "zeroCoords": 0,
+    "missingCreatedAt": 0,
+    "statusCounts": {
+      "resolved": 1548,
+      "reported": 1765,
+      "verified": 1229,
+      "in_progress": 459
+    },
+    "note": "No document has a missing or zero coordinate, so the falsy guard in isWithinRadius (which would treat those as in-radius) does not affect these numbers."
+  },
+  "indexes": {
+    "note": "The v1 repo has no firestore.indexes.json — these composite indexes are console-only and unversioned. Where indexExists is false the query throws FAILED_PRECONDITION at runtime and the v1 UI swallows it, showing an empty list rather than an error. Phase 1 must bring these into the repo.",
+    "probed": [
+      {
+        "label": "getArchivedIssues: status ASC, verificationCount ASC, createdAt DESC",
+        "indexExists": false,
+        "documents": null,
+        "error": "FAILED_PRECONDITION: the composite index does not exist"
+      },
+      {
+        "label": "subscribeToUserIssues: reportedBy.uid ASC, createdAt DESC",
+        "indexExists": false,
+        "documents": null,
+        "error": "FAILED_PRECONDITION: the composite index does not exist"
+      }
+    ]
+  },
+  "findings": [
+    {
+      "id": "feed-recall-collapse",
+      "severity": "critical",
+      "summary": "The feed delivers roughly one issue in sixteen, in every city, including the city holding the largest share of the data.",
+      "evidence": "Recall is 4.5%-6.8% in every city measured. Delhi holds the largest share of the data (1986 of 5000 issues across the measured cities) and still loses 94.1% of its own issues. The 300-document cap is the binding constraint everywhere; geography decides only who suffers most, not whether anyone suffers.",
+      "cause": "issueService.subscribeToIssues orders by createdAt and caps at 300 with no geo predicate. Proximity is applied in the browser to whatever those 300 happen to be, so the cap — not the radius — decides the feed.",
+      "phase1Action": "Replace with geohash range queries so the cap applies per locality rather than nationwide."
+    },
+    {
+      "id": "missing-composite-indexes",
+      "severity": "critical",
+      "summary": "subscribeToUserIssues and getArchivedIssues have never worked in production. Both require composite indexes that do not exist.",
+      "evidence": "Probed directly against the live project during this run. subscribeToUserIssues (reportedBy.uid ASC, createdAt DESC): index MISSING. getArchivedIssues (status ASC, verificationCount ASC, createdAt DESC): index MISSING. A missing index makes the query throw FAILED_PRECONDITION on every call. There is no firestore.indexes.json in the repo, so neither index was ever version-controlled.",
+      "userFacingEffect": "Profile > My Reports and the Dashboard personal statistics return nothing for every user, always. The Home > Archive tab is always empty.",
+      "phase1Action": "Bring firestore.indexes.json into the repo and deploy it, so index requirements are versioned alongside the queries that need them."
+    },
+    {
+      "id": "failures-masked-in-ui",
+      "severity": "high",
+      "summary": "The permanent query failures above are invisible because the UI presents them as empty results rather than errors.",
+      "evidence": "src/pages/Profile.jsx:78 and src/pages/Dashboard.jsx:245 each start a 6-second timeout commented as a guard for a missing index, then stop the loading spinner and render an empty state. src/pages/Home.jsx:262 catches the archive query error with the comment \"silently fail\".",
+      "note": "These were written as defensive guards against a transient condition. In practice the condition is permanent, so the guards convert a hard failure into a plausible-looking empty list — which is why the broken queries went unnoticed.",
+      "phase1Action": "Remove the timeouts once indexes are versioned. Surface query errors rather than rendering them as empty states."
+    },
+    {
+      "id": "non-seeded-documents",
+      "severity": "info",
+      "summary": "1 document(s) in the collection were not written by scripts/seed.js. Real hackathon-era reports.",
+      "documents": [
+        {
+          "id": "1pV5AI9rmiapL2zVxVV5",
+          "city": "Gohana",
+          "status": "reported",
+          "category": "Garbage/Waste",
+          "createdAt": "2026-07-03T17:16:14.337Z"
+        }
+      ],
+      "note": "Kept deliberately. These are the only documents in the collection not produced by the generator, which makes them the useful migration test case: a real document shaped by the v1 app rather than by seed.js. Do not delete or regenerate them.",
+      "phase1Action": "Verify the schema migration and geohash backfill handle these correctly, not just the synthetic documents."
+    }
+  ],
+  "feedCorrectness": {
+    "headline": {
+      "statement": "Recall is 4.5%-6.8% in every city measured. Delhi holds the largest share of the data (1986 of 5000 issues across the measured cities) and still loses 94.1% of its own issues. The 300-document cap is the binding constraint everywhere; geography decides only who suffers most, not whether anyone suffers.",
+      "recallRange": {
+        "min": 0.0452,
+        "max": 0.0675
+      },
+      "mostRepresentedCity": {
+        "city": "Delhi",
+        "existingWithinRadius": 1986,
+        "recall": 0.0589,
+        "missedByClient": 1869
+      },
+      "misreadingToAvoid": "Do not read this as \"the smallest city is worst\". Ranking cities against each other hides the finding: no city is adequately served, and fixing the worst-ranked one would not fix the problem."
+    },
+    "cities": [
+      {
+        "city": "Delhi",
+        "userAt": {
+          "lat": 28.6139,
+          "lng": 77.209
+        },
+        "existingWithinRadius": 1986,
+        "deliveredWithinRadius": 117,
+        "visibleOnHomeFeed": 117,
+        "recall": 0.0589,
+        "missedByClient": 1869
+      },
+      {
+        "city": "Mumbai",
+        "userAt": {
+          "lat": 19.076,
+          "lng": 72.8777
+        },
+        "existingWithinRadius": 948,
+        "deliveredWithinRadius": 57,
+        "visibleOnHomeFeed": 57,
+        "recall": 0.0601,
+        "missedByClient": 891
+      },
+      {
+        "city": "Bangalore",
+        "userAt": {
+          "lat": 12.9716,
+          "lng": 77.5946
+        },
+        "existingWithinRadius": 935,
+        "deliveredWithinRadius": 63,
+        "visibleOnHomeFeed": 63,
+        "recall": 0.0674,
+        "missedByClient": 872
+      },
+      {
+        "city": "Chennai",
+        "userAt": {
+          "lat": 13.0827,
+          "lng": 80.2707
+        },
+        "existingWithinRadius": 598,
+        "deliveredWithinRadius": 27,
+        "visibleOnHomeFeed": 27,
+        "recall": 0.0452,
+        "missedByClient": 571
+      },
+      {
+        "city": "Kolkata",
+        "userAt": {
+          "lat": 22.5726,
+          "lng": 88.3639
+        },
+        "existingWithinRadius": 533,
+        "deliveredWithinRadius": 36,
+        "visibleOnHomeFeed": 36,
+        "recall": 0.0675,
+        "missedByClient": 497
+      }
+    ]
+  },
+  "documentsRead": {
+    "home": {
+      "listeners": [
+        "subscribeToIssues"
+      ],
+      "documents": 300
+    },
+    "mapView": {
+      "listeners": [
+        "subscribeToIssues"
+      ],
+      "documents": 300
+    },
+    "dashboard": {
+      "listeners": [
+        "subscribeToIssues",
+        "subscribeToUserIssues"
+      ],
+      "documents": "300 + N",
+      "actualDocuments": 300,
+      "note": "subscribeToUserIssues is unbounded — N is the number of issues the signed-in user has reported. Distribution across seeded reporters below. If its composite index is missing the query throws and N is effectively 0, so actualDocuments is the figure that holds today and the \"300 + N\" projection only applies once the index exists.",
+      "reporterIssueCount": {
+        "reporters": 61,
+        "min": 1,
+        "median": 83,
+        "mean": 82,
+        "max": 106
+      },
+      "documentsForMedianUser": 383,
+      "documentsForHeaviestUser": 406
+    },
+    "homeArchiveTab": {
+      "listeners": [
+        "getArchivedIssues"
+      ],
+      "documents": null,
+      "note": "Per interaction, not per page load. getArchivedIssues has no limit clause: it reads every matching document and applies the 7-day cutoff in JavaScript afterwards. A null here means the query cannot run at all because its composite index is missing — see indexes below."
+    }
+  },
+  "feedPayload": {
+    "documents": 300,
+    "serializedBytes": 245870,
+    "serializedKb": 240.1,
+    "bytesPerDocument": 820,
+    "method": "Buffer.byteLength(JSON.stringify(docs), \"utf8\") where docs is the array of { id, ...data } returned by the client query, with Firestore Timestamps converted to ISO 8601 strings. A proxy for wire size, not the WebChannel wire size itself. Phase 1 must use this identical method for the number to be comparable.",
+    "note": "One global figure. The v1 feed query has no geo predicate, so every city pays this same cost regardless of where the user is. In phase 1 this becomes a per-city number. Expect this to run roughly double the browser-measured figure in manualReference: uncompressed JSON of parsed data is more verbose than the compressed WebChannel wire format. That gap is expected and harmless — the value of this number is that phase 1 recomputes it the same way."
+  },
+  "dataShape": {
+    "note": "Grouped by the stored location.city label. Phase 1 uses these bounds to sanity-check that geohash range queries return the same set the Haversine scan does.",
+    "cities": [
+      {
+        "city": "Delhi",
+        "count": 1986,
+        "missingCoords": 0,
+        "bounds": {
+          "minLat": 28.452461,
+          "maxLat": 28.775081,
+          "minLng": 77.024444,
+          "maxLng": 77.39173
+        }
+      },
+      {
+        "city": "Mumbai",
+        "count": 948,
+        "missingCoords": 0,
+        "bounds": {
+          "minLat": 18.913912,
+          "maxLat": 19.237704,
+          "minLng": 72.70731,
+          "maxLng": 73.04726
+        }
+      },
+      {
+        "city": "Bangalore",
+        "count": 935,
+        "missingCoords": 0,
+        "bounds": {
+          "minLat": 12.8095,
+          "maxLat": 13.132027,
+          "minLng": 77.429883,
+          "maxLng": 77.758588
+        }
+      },
+      {
+        "city": "Chennai",
+        "count": 598,
+        "missingCoords": 0,
+        "bounds": {
+          "minLat": 12.924295,
+          "maxLat": 13.241033,
+          "minLng": 80.106298,
+          "maxLng": 80.435585
+        }
+      },
+      {
+        "city": "Kolkata",
+        "count": 533,
+        "missingCoords": 0,
+        "bounds": {
+          "minLat": 22.414076,
+          "maxLat": 22.733382,
+          "minLng": 88.196525,
+          "maxLng": 88.537906
+        }
+      },
+      {
+        "city": "Gohana",
+        "count": 1,
+        "missingCoords": 0,
+        "bounds": {
+          "minLat": 29.132578,
+          "maxLat": 29.132578,
+          "minLng": 76.695122,
+          "maxLng": 76.695122
+        }
+      }
+    ]
+  },
+  "geohashSanityCheck": {
+    "note": "Phase 1 geohash range queries must return byRadiusScan for each city. Where agree is true, the city label and the radius scan pick out the identical set, so either can be used to validate the geohash result.",
+    "allAgree": true,
+    "cities": [
+      {
+        "city": "Delhi",
+        "byRadiusScan": 1986,
+        "byCityLabel": 1986,
+        "agree": true
+      },
+      {
+        "city": "Mumbai",
+        "byRadiusScan": 948,
+        "byCityLabel": 948,
+        "agree": true
+      },
+      {
+        "city": "Bangalore",
+        "byRadiusScan": 935,
+        "byCityLabel": 935,
+        "agree": true
+      },
+      {
+        "city": "Chennai",
+        "byRadiusScan": 598,
+        "byCityLabel": 598,
+        "agree": true
+      },
+      {
+        "city": "Kolkata",
+        "byRadiusScan": 533,
+        "byCityLabel": 533,
+        "agree": true
+      }
+    ]
+  },
+  "manualReference": {
+    "source": "browser-measured, captured by hand in devtools",
+    "scriptReproduced": false,
+    "location": "Delhi",
+    "payloadKb": 121,
+    "timeToFirstRenderMs": 239,
+    "note": "Node cannot reproduce WebChannel wire size or time-to-render. Recorded for context only — do not compare phase 1 numbers against this. Compare against feedPayload.serializedBytes, which is script-derived."
+  }
+}

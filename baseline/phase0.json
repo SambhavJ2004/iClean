@@ -1,7 +1,7 @@
 {
   "phase": 0,
   "subject": "iClean v1 — pre-migration baseline",
-  "generatedAt": "2026-09-01T14:48:56.634Z",
+  "generatedAt": "2026-09-04T16:36:35.563Z",
   "generatedBy": "scripts/measure-baseline.js",
   "assumptions": {
     "syntheticUserAt": "city centre, coordinates copied from scripts/seed.js",
@@ -211,7 +211,7 @@
     "serializedBytes": 245870,
     "serializedKb": 240.1,
     "bytesPerDocument": 820,
-    "method": "Buffer.byteLength(JSON.stringify(docs), \"utf8\") where docs is the array of { id, ...data } returned by the client query, with Firestore Timestamps converted to ISO 8601 strings. A proxy for wire size, not the WebChannel wire size itself. Phase 1 must use this identical method for the number to be comparable.",
+    "method": "Buffer.byteLength(JSON.stringify(docs), \"utf8\") where docs is the array of { id, ...data } returned by the client query, with Firestore Timestamps converted to ISO 8601 strings. A proxy for wire size, not the WebChannel wire size itself. Phase 1 must use this identical method for the number to be comparable.\n\nCOMPARE TOTAL PAYLOAD PER FEED LOAD, NOT BYTES PER DOCUMENT. Phase 1 adds a geohash field to every document, so bytesPerDocument goes UP by construction. Read as a per-document figure that looks like a regression; it is not. The figure that must fall is serializedBytes for one feed load, because the feed stops shipping documents from other cities. bytesPerDocument is recorded for diagnosis only — never quote it as a phase 1 result.",
     "note": "One global figure. The v1 feed query has no geo predicate, so every city pays this same cost regardless of where the user is. In phase 1 this becomes a per-city number. Expect this to run roughly double the browser-measured figure in manualReference: uncompressed JSON of parsed data is more verbose than the compressed WebChannel wire format. That gap is expected and harmless — the value of this number is that phase 1 recomputes it the same way."
   },
   "dataShape": {
@@ -285,41 +285,88 @@
       }
     ]
   },
-  "geohashSanityCheck": {
-    "note": "Phase 1 geohash range queries must return byRadiusScan for each city. Where agree is true, the city label and the radius scan pick out the identical set, so either can be used to validate the geohash result.",
-    "allAgree": true,
-    "cities": [
+  "acceptanceTest": {
+    "groundTruth": {
+      "note": "Two independent methods for deciding which issues belong to a city: the stored location.city label, and a Haversine radius scan from the centre. Where agree is true they pick out the identical set, so either can validate a phase 1 geohash result.",
+      "allAgree": true,
+      "cities": [
+        {
+          "city": "Delhi",
+          "byRadiusScan": 1986,
+          "byCityLabel": 1986,
+          "agree": true,
+          "v1QueryPrecision": 0.39,
+          "v1DocumentsDiscardedByBrowser": 183
+        },
+        {
+          "city": "Mumbai",
+          "byRadiusScan": 948,
+          "byCityLabel": 948,
+          "agree": true,
+          "v1QueryPrecision": 0.19,
+          "v1DocumentsDiscardedByBrowser": 243
+        },
+        {
+          "city": "Bangalore",
+          "byRadiusScan": 935,
+          "byCityLabel": 935,
+          "agree": true,
+          "v1QueryPrecision": 0.21,
+          "v1DocumentsDiscardedByBrowser": 237
+        },
+        {
+          "city": "Chennai",
+          "byRadiusScan": 598,
+          "byCityLabel": 598,
+          "agree": true,
+          "v1QueryPrecision": 0.09,
+          "v1DocumentsDiscardedByBrowser": 273
+        },
+        {
+          "city": "Kolkata",
+          "byRadiusScan": 533,
+          "byCityLabel": 533,
+          "agree": true,
+          "v1QueryPrecision": 0.12,
+          "v1DocumentsDiscardedByBrowser": 264
+        }
+      ]
+    },
+    "supersedes": "An earlier version of this file asked phase 1 geohash queries to return byRadiusScan per city. That was wrong and phase 1 must not chase it. Returning 1986 documents in one query means an unbounded query — the exact problem the rewrite exists to fix. Nine geohash bounds at limit(100) caps at 900, which is correct behaviour, not a failure. Recall is the wrong metric for a paginated feed.",
+    "properties": [
       {
-        "city": "Delhi",
-        "byRadiusScan": 1986,
-        "byCityLabel": 1986,
-        "agree": true
+        "id": "precision",
+        "statement": "Every document returned by the feed is genuinely within the radius.",
+        "target": "100%",
+        "measure": "For each returned document, Haversine distance from the query centre <= radius. Precision = in-radius returned / total returned.",
+        "whyItMatters": "This is the property v1 fails. v1 returns documents from every city in the country and relies on the browser to discard them. Geohash bounds over-cover slightly by construction, so phase 1 must still apply an exact distance filter after the fetch to reach 100%.",
+        "v1Status": "fails",
+        "v1Measured": "See groundTruth.cities[].v1QueryPrecision — the fraction of each query result actually within the radius, measured this run."
       },
       {
-        "city": "Mumbai",
-        "byRadiusScan": 948,
-        "byCityLabel": 948,
-        "agree": true
+        "id": "ordering",
+        "statement": "The first page is the correct first page under the stated ordering rule.",
+        "target": "first page matches the rule exactly",
+        "orderingRule": "Newest first among documents within the radius. Page size 30.",
+        "constraint": "A Firestore geohash range query orders by geohash, not by date, and Firestore permits only one range field per query. The feed therefore fetches each geohash bound separately, merges the results client-side, filters by exact distance, then sorts by createdAt descending.",
+        "honestCaveat": "Page 1 is the newest 30 of the merged candidate set, which is only the true global newest 30 in the radius if each bound query fetched far enough down its own geohash range to include every candidate newer than the 30th result. With a per-bound limit this is not guaranteed. State the per-bound limit alongside the number, and either accept \"newest 30 of what was fetched\" or over-fetch per bound and document the factor. Do not claim a stronger guarantee than the query shape supports.",
+        "v1Status": "fails differently — v1 orders globally by createdAt, so its page 1 is genuinely the newest 300 nationwide, but almost none of them are nearby."
       },
       {
-        "city": "Bangalore",
-        "byRadiusScan": 935,
-        "byCityLabel": 935,
-        "agree": true
-      },
-      {
-        "city": "Chennai",
-        "byRadiusScan": 598,
-        "byCityLabel": 598,
-        "agree": true
-      },
-      {
-        "city": "Kolkata",
-        "byRadiusScan": 533,
-        "byCityLabel": 533,
-        "agree": true
+        "id": "reachability",
+        "statement": "Paging through the feed reaches the full byRadiusScan set for a city.",
+        "target": "paged total == byRadiusScan for the tested city",
+        "measure": "Page one city to exhaustion, following the cursor until no further results, and match the deduplicated count against byRadiusScan.",
+        "whyItMatters": "This is where byRadiusScan is the correct target. No single query need return it; the sequence of pages must.",
+        "v1Status": "fails permanently — see capSemantics. v1 documents beyond the 300 cap cannot be reached by any client action."
       }
-    ]
+    ],
+    "capSemantics": {
+      "note": "v1 and v2 both cap results, but the caps differ in kind. This is the actual fix, and it is not visible in a raw count comparison.",
+      "v1": "Truncates by global recency: orderBy(createdAt desc).limit(300) across the whole country. Everything past the cap is unreachable — no scroll, filter or retry in the v1 client can surface it, because the cap is applied before proximity is considered.",
+      "v2": "Truncates by page: a per-bound limit within geohash ranges that already cover only the requested locality. The remainder is one query away via the next cursor.",
+      "implication": "A phase 1 result that returns fewer documents per query than v1 is not a regression. Compare precision and reachability, not documents returned by a single call."
+    }
   },
   "manualReference": {
     "source": "browser-measured, captured by hand in devtools",

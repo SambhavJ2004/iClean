@@ -65,7 +65,13 @@ const PAYLOAD_METHOD =
   '{ id, ...data } returned by the client query, with Firestore Timestamps ' +
   'converted to ISO 8601 strings. A proxy for wire size, not the WebChannel ' +
   'wire size itself. Phase 1 must use this identical method for the number to ' +
-  'be comparable.'
+  'be comparable.\n\n' +
+  'COMPARE TOTAL PAYLOAD PER FEED LOAD, NOT BYTES PER DOCUMENT. Phase 1 adds ' +
+  'a geohash field to every document, so bytesPerDocument goes UP by ' +
+  'construction. Read as a per-document figure that looks like a regression; ' +
+  'it is not. The figure that must fall is serializedBytes for one feed load, ' +
+  'because the feed stops shipping documents from other cities. bytesPerDocument ' +
+  'is recorded for diagnosis only — never quote it as a phase 1 result.'
 
 // A browser-measured figure captured by hand against the v1 client. Kept for
 // context; this script does not and cannot reproduce it.
@@ -340,26 +346,128 @@ function correctnessHeadline(correctness) {
 }
 
 /**
- * Cross-checks the two ways of deciding which issues belong to a city: the
- * stored location.city label, and a Haversine radius scan from the centre.
- * Phase 1 replaces the radius scan with a geohash range query and must
- * reproduce the same set — this records what "the same set" means today.
+ * Ground truth per city, by two independent methods, plus the acceptance test
+ * phase 1 is measured against.
+ *
+ * byRadiusScan is ground truth for REACHABILITY only. It is deliberately NOT
+ * a target for a single query to return: requiring one query to return 1986
+ * documents would mean unbounded queries, which is the problem being fixed.
  */
-function geohashSanityCheck(correctness, shape) {
+function acceptanceTest(correctness, shape) {
   const byCity = Object.fromEntries(shape.map((s) => [s.city, s.count]))
   const cities = correctness.map((r) => ({
     city: r.city,
     byRadiusScan: r.existingWithinRadius,
     byCityLabel: byCity[r.city] ?? 0,
     agree: (byCity[r.city] ?? 0) === r.existingWithinRadius,
+    // Query-level precision: of the documents the v1 query hands the client,
+    // the fraction actually within the radius. The browser discards the rest.
+    v1QueryPrecision: Number(
+      (r.deliveredWithinRadius / CLIENT_QUERY_LIMIT).toFixed(4)
+    ),
+    v1DocumentsDiscardedByBrowser: CLIENT_QUERY_LIMIT - r.deliveredWithinRadius,
   }))
+
   return {
-    note:
-      'Phase 1 geohash range queries must return byRadiusScan for each city. ' +
-      'Where agree is true, the city label and the radius scan pick out the ' +
-      'identical set, so either can be used to validate the geohash result.',
-    allAgree: cities.every((c) => c.agree),
-    cities,
+    groundTruth: {
+      note:
+        'Two independent methods for deciding which issues belong to a city: ' +
+        'the stored location.city label, and a Haversine radius scan from the ' +
+        'centre. Where agree is true they pick out the identical set, so either ' +
+        'can validate a phase 1 geohash result.',
+      allAgree: cities.every((c) => c.agree),
+      cities,
+    },
+
+    supersedes:
+      'An earlier version of this file asked phase 1 geohash queries to return ' +
+      'byRadiusScan per city. That was wrong and phase 1 must not chase it. ' +
+      'Returning 1986 documents in one query means an unbounded query — the ' +
+      'exact problem the rewrite exists to fix. Nine geohash bounds at ' +
+      'limit(100) caps at 900, which is correct behaviour, not a failure. ' +
+      'Recall is the wrong metric for a paginated feed.',
+
+    properties: [
+      {
+        id: 'precision',
+        statement:
+          'Every document returned by the feed is genuinely within the radius.',
+        target: '100%',
+        measure:
+          'For each returned document, Haversine distance from the query ' +
+          'centre <= radius. Precision = in-radius returned / total returned.',
+        whyItMatters:
+          'This is the property v1 fails. v1 returns documents from every city ' +
+          'in the country and relies on the browser to discard them. Geohash ' +
+          'bounds over-cover slightly by construction, so phase 1 must still ' +
+          'apply an exact distance filter after the fetch to reach 100%.',
+        v1Status: 'fails',
+        v1Measured:
+          'See groundTruth.cities[].v1QueryPrecision — the fraction of each ' +
+          'query result actually within the radius, measured this run.',
+      },
+      {
+        id: 'ordering',
+        statement:
+          'The first page is the correct first page under the stated ordering ' +
+          'rule.',
+        target: 'first page matches the rule exactly',
+        orderingRule:
+          'Newest first among documents within the radius. Page size 30.',
+        constraint:
+          'A Firestore geohash range query orders by geohash, not by date, and ' +
+          'Firestore permits only one range field per query. The feed therefore ' +
+          'fetches each geohash bound separately, merges the results client-side, ' +
+          'filters by exact distance, then sorts by createdAt descending.',
+        honestCaveat:
+          'Page 1 is the newest 30 of the merged candidate set, which is only ' +
+          'the true global newest 30 in the radius if each bound query fetched ' +
+          'far enough down its own geohash range to include every candidate ' +
+          'newer than the 30th result. With a per-bound limit this is not ' +
+          'guaranteed. State the per-bound limit alongside the number, and ' +
+          'either accept "newest 30 of what was fetched" or over-fetch per ' +
+          'bound and document the factor. Do not claim a stronger guarantee ' +
+          'than the query shape supports.',
+        v1Status:
+          'fails differently — v1 orders globally by createdAt, so its page 1 ' +
+          'is genuinely the newest 300 nationwide, but almost none of them are ' +
+          'nearby.',
+      },
+      {
+        id: 'reachability',
+        statement:
+          'Paging through the feed reaches the full byRadiusScan set for a city.',
+        target: 'paged total == byRadiusScan for the tested city',
+        measure:
+          'Page one city to exhaustion, following the cursor until no further ' +
+          'results, and match the deduplicated count against byRadiusScan.',
+        whyItMatters:
+          'This is where byRadiusScan is the correct target. No single query ' +
+          'need return it; the sequence of pages must.',
+        v1Status:
+          'fails permanently — see capSemantics. v1 documents beyond the 300 ' +
+          'cap cannot be reached by any client action.',
+      },
+    ],
+
+    capSemantics: {
+      note:
+        'v1 and v2 both cap results, but the caps differ in kind. This is the ' +
+        'actual fix, and it is not visible in a raw count comparison.',
+      v1:
+        `Truncates by global recency: orderBy(createdAt desc).limit(` +
+        `${CLIENT_QUERY_LIMIT}) across the whole country. Everything past the ` +
+        'cap is unreachable — no scroll, filter or retry in the v1 client can ' +
+        'surface it, because the cap is applied before proximity is considered.',
+      v2:
+        'Truncates by page: a per-bound limit within geohash ranges that already ' +
+        'cover only the requested locality. The remainder is one query away via ' +
+        'the next cursor.',
+      implication:
+        'A phase 1 result that returns fewer documents per query than v1 is not ' +
+        'a regression. Compare precision and reachability, not documents ' +
+        'returned by a single call.',
+    },
   }
 }
 
@@ -581,6 +689,14 @@ function printSummary(report) {
     `  ${fp.documents} documents, ${fp.serializedKb} kB serialized (${fp.bytesPerDocument} B/doc)`
   )
 
+  console.log('\nQuery-level precision (fraction of the result actually nearby)')
+  report.acceptanceTest.groundTruth.cities.forEach((c) => {
+    console.log(
+      `  ${c.city.padEnd(12)}${(c.v1QueryPrecision * 100).toFixed(1).padStart(6)}%` +
+        `   ${c.v1DocumentsDiscardedByBrowser} of ${CLIENT_QUERY_LIMIT} discarded by the browser`
+    )
+  })
+
   console.log('\nFindings')
   report.findings.forEach((f) => {
     console.log(`  [${f.severity}] ${f.id}`)
@@ -690,7 +806,7 @@ const report = {
       'Haversine scan does.',
     cities: shape,
   },
-  geohashSanityCheck: geohashSanityCheck(correctness, shape),
+  acceptanceTest: acceptanceTest(correctness, shape),
   manualReference: MANUAL_REFERENCE,
 }
 

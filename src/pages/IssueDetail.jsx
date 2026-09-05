@@ -43,7 +43,6 @@ import {
   updateIssueStatus,
   addVerification,
   addComment,
-  getComments,
   resolveWithProof,
 } from '../services/issueService'
 import { generateComplaint, verifyResolution } from '../services/gemini'
@@ -131,12 +130,10 @@ export default function IssueDetail() {
     const fetchData = async () => {
       setLoading(true)
       try {
-        const [issueData, commentsData] = await Promise.all([
-          getIssueById(id),
-          getComments(id),
-        ])
+        // Comments are cut from scope in v2; the subcollection is denied by the
+        // security rules, so nothing reads it.
+        const issueData = await getIssueById(id)
         setIssue(issueData)
-        setComments(commentsData)
       } catch (err) {
         // silently fail; issue stays null
       } finally {

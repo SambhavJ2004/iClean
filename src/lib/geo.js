@@ -78,24 +78,31 @@ export function cellsAtPrecision(center, radiusKm, precision) {
   const toLng = (km, lat) => km / (111 * Math.cos((lat * Math.PI) / 180))
   const cells = new Set()
 
+  const add = (lat, lng) => {
+    // A circle near the antimeridian or a pole produces coordinates outside
+    // the valid range, which geohashForLocation rejects. Wrap longitude and
+    // clamp latitude so those positions are covered instead of throwing.
+    //
+    // Wrapping is sound here precisely because these are equality cells: the
+    // set is allowed to be discontiguous, so a circle spanning +179 to -179
+    // simply yields cells on both sides. A geohash RANGE scan could not do
+    // this — another reason the equality shape is the right one.
+    const wrappedLng = ((((lng + 180) % 360) + 360) % 360) - 180
+    const clampedLat = Math.max(-90, Math.min(90, lat))
+    cells.add(geohashForLocation([clampedLat, wrappedLng]).slice(0, precision))
+  }
+
   for (let dy = -radiusKm; dy <= radiusKm; dy += step) {
     for (let dx = -radiusKm; dx <= radiusKm; dx += step) {
       if (dx * dx + dy * dy > radiusKm * radiusKm) continue
-      cells.add(
-        geohashForLocation([
-          center.lat + toLat(dy),
-          center.lng + toLng(dx, center.lat),
-        ]).slice(0, precision)
-      )
+      add(center.lat + toLat(dy), center.lng + toLng(dx, center.lat))
     }
   }
   for (let a = 0; a < 360; a += 1) {
     const r = (a * Math.PI) / 180
-    cells.add(
-      geohashForLocation([
-        center.lat + toLat(radiusKm * Math.sin(r)),
-        center.lng + toLng(radiusKm * Math.cos(r), center.lat),
-      ]).slice(0, precision)
+    add(
+      center.lat + toLat(radiusKm * Math.sin(r)),
+      center.lng + toLng(radiusKm * Math.cos(r), center.lat)
     )
   }
   return [...cells]
@@ -120,12 +127,32 @@ export function cellsAtPrecision(center, radiusKm, precision) {
  *   3. Never silently shrink the radius. That answers a question the user did
  *      not ask. If no stored precision fits, throw and let the caller decide.
  *
- * Case 3 is unreachable for the two supported radii. Sampled over 500
- * positions across India, including inside the dense city discs, the maximum
- * cell count was 12 at 5km/precision 5 and 10 at 25km/precision 4, against a
- * ceiling of 30. Precision 3 is therefore not stored or indexed — it would be
- * dead weight. If a future radius option changes that, add geohash3 and its
- * composite index before extending QUERYABLE_PRECISIONS.
+ * Case 3 was NOT OBSERVED in 500 sampled positions across India, including
+ * inside the dense city discs: the maximum cell count was 12 at 5km/precision 5
+ * and 10 at 25km/precision 4, against a ceiling of 30. Sampling cannot prove it
+ * is unreachable, only that it did not occur — which is why the throw exists
+ * rather than an assertion. Precision 3 is not stored or indexed on that basis.
+ *
+ * LATITUDE CAVEAT. Those numbers are an India result, not a universal one.
+ * A geohash cell is a fixed span in degrees, so its east-west width in
+ * kilometres shrinks as cos(latitude): a fixed-km radius spans more cells the
+ * further you are from the equator. Measured, 300 random longitudes per band,
+ * worst case observed:
+ *
+ *     band              5km / precision 5     25km / precision 4
+ *     0-10 deg N                12                    10
+ *     8-35 deg N (India)        12                    10
+ *     45-55 deg N               14                    12
+ *     60-70 deg N               21                    17
+ *     75-82 deg N               39  EXCEEDS 30        34  EXCEEDS 30
+ *
+ * So the fallback is not decoration. Above roughly 70 degrees the precision-5
+ * ladder step genuinely breaches the IN ceiling and the coarsening path fires;
+ * in the far Arctic even precision 4 at 25km exceeds it and cellsForRadius
+ * throws, which is the designed outcome rather than a silent wrong answer.
+ *
+ * Do not reuse the max-12-against-30 headroom outside this latitude band.
+ * Re-run the sampling for any new region before assuming precision 5 fits.
  *
  * @param {{lat:number,lng:number}} center
  * @param {number} radiusKm

@@ -320,17 +320,49 @@ function correctnessHeadline(correctness) {
   )
   const pct = (n) => `${(n * 100).toFixed(1)}%`
 
+  const SCREEN = 30
+  const cannotFill = correctness.filter((r) => r.deliveredWithinRadius < SCREEN)
+
   return {
+    // The capability claim leads. It is a statement about what the v1 design
+    // could not do, which survives scrutiny in a way a speed ratio does not:
+    // no read budget, retry or scroll changes it, because the cap is applied
+    // before proximity is ever considered.
     statement:
-      `Recall is ${pct(lo)}-${pct(hi)} in every city measured. ` +
-      `${biggest.city} holds the largest share of the data ` +
-      `(${biggest.existingWithinRadius} of ${correctness.reduce(
-        (s, r) => s + r.existingWithinRadius,
-        0
-      )} issues across the measured cities) and still loses ` +
-      `${pct(1 - biggest.recall)} of its own issues. The 300-document cap is ` +
-      'the binding constraint everywhere; geography decides only who suffers ' +
-      'most, not whether anyone suffers.',
+      cannotFill.length > 0
+        ? `v1 cannot fill a ${SCREEN}-item nearby screen at any read cost in ` +
+          `${cannotFill.map((r) => `${r.city} (${r.deliveredWithinRadius} nearby ` +
+          `from ${CLIENT_QUERY_LIMIT} documents read)`).join(', ')}. ` +
+          `Recall is ${pct(lo)}-${pct(hi)} in every city measured, including ` +
+          `${biggest.city}, which holds the largest share of the data and still ` +
+          `loses ${pct(1 - biggest.recall)} of its own issues. The ` +
+          `${CLIENT_QUERY_LIMIT}-document cap is the binding constraint ` +
+          'everywhere; geography decides only who suffers most, not whether ' +
+          'anyone suffers.'
+        : `Recall is ${pct(lo)}-${pct(hi)} in every city measured, including ` +
+          `${biggest.city}, which holds the largest share of the data and still ` +
+          `loses ${pct(1 - biggest.recall)} of its own issues.`,
+
+    capability: {
+      screenSize: SCREEN,
+      note:
+        'Whether v1 can fill one screen with nearby issues. Where false, no ' +
+        'amount of reading fixes it: the client has no way to reach past the ' +
+        `${CLIENT_QUERY_LIMIT}-document cap, and proximity is applied only ` +
+        'after that cap has already truncated the result.',
+      cities: correctness.map((r) => ({
+        city: r.city,
+        nearbyDelivered: r.deliveredWithinRadius,
+        canFillScreen: r.deliveredWithinRadius >= SCREEN,
+      })),
+    },
+
+    doNotQuote:
+      'Do not express the phase 1 improvement as a read-count ratio. Reads per ' +
+      'FETCHED page and reads per DISPLAYED result differ by the over-fetch ' +
+      'factor, so a ratio taken from the wrong one is wrong by 3x. Where a ' +
+      'number is needed, use reads per 30 displayed results, per city, per ' +
+      'radius. Prefer the capability statement above.',
     recallRange: { min: lo, max: hi },
     mostRepresentedCity: {
       city: biggest.city,

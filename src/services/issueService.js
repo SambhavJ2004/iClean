@@ -212,9 +212,20 @@ export async function validateAndUseInviteCode(code) {
 
   const normalizedCode = code.trim().toUpperCase()
 
-  // Check Firestore for the code
+  // Check Firestore for the code. The security rules deny this read: roles
+  // moved to Auth custom claims, so no client is allowed to see the code table.
+  // Treat the denial as an invalid code rather than letting it reject, so a
+  // user who types a code still completes sign-in as a citizen.
   const ref = doc(db, 'inviteCodes', normalizedCode)
-  const snap = await getDoc(ref)
+  let snap
+  try {
+    snap = await getDoc(ref)
+  } catch (err) {
+    if (err?.code === 'permission-denied') {
+      return { valid: false, reason: 'Invite codes are no longer issued' }
+    }
+    throw err
+  }
 
   if (!snap.exists()) {
     return { valid: false, reason: 'Invalid invite code' }

@@ -46,11 +46,11 @@ export const DEFAULT_RADIUS_KM = 5
 export const EXPANDED_RADIUS_KM = 25
 
 /**
- * Hard ceiling on candidates fetched across all geohash bounds for one feed
- * load. Reaching it means the candidate set was not fetched completely, so the
- * ordering guarantee degrades and the UI must say so rather than pretend.
+ * Rows fetched per query. Distinct from FEED_PAGE_SIZE: cells over-cover the
+ * circle, so some fetched rows fail the exact-distance filter and the feed
+ * pages again. Measured cost to fill a 30-item screen is 62-99 reads at 5km.
  */
-export const CANDIDATE_SAFETY_LIMIT = 500
+export const FETCH_PAGE_SIZE = 30
 
 // ---------------------------------------------------------------------------
 // Proximity gates

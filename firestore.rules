@@ -1,0 +1,50 @@
+rules_version = '2';
+
+// The client never writes. Every write goes through a Cloud Function using the
+// Admin SDK, which bypasses these rules entirely. Reads stay direct, so the
+// client keeps querying Firestore without a function in the path.
+//
+// Rules are a permissive union: access is granted if ANY match grants it. There
+// is no way to subtract a grant, so anything not explicitly allowed is denied.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Civic issue reports are public data — the whole point is that anyone can
+    // see what has been reported nearby, signed in or not.
+    //
+    // This match covers the issue document only, NOT its subcollections. The
+    // comments subcollection is deliberately left with no rule: the feature is
+    // cut, so it is denied.
+    match /issues/{issueId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // A user document holds an email address and a home location. It is
+    // readable only by the person it describes.
+    //
+    // Nothing in the client reads another user's document: reporter name and
+    // photo are denormalized onto the issue at write time. If a future feature
+    // needs a field from another user, denormalize that field onto the issue
+    // rather than loosening this rule.
+    match /users/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Invite codes were world-readable in v1, which leaked every admin code to
+    // any client that could guess a document id. Roles move to Auth custom
+    // claims, so no client ever needs to read these.
+    match /inviteCodes/{code} {
+      allow read, write: if false;
+    }
+
+    // Explicit default deny. This grants nothing and changes no outcome — it
+    // documents that collections added later are denied until they are given a
+    // rule deliberately. The audit log added in phase 2 lands here.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

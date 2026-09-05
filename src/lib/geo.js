@@ -1,24 +1,50 @@
 /**
  * Geospatial helpers for the v2 feed.
  *
- * Distance uses geofire-common's implementation rather than a hand-rolled
- * Haversine, so the exact-distance filter and the geohash bounds it filters
- * come from the same library and cannot drift apart.
+ * Location queries use coarse-cell EQUALITY (`where in` on a stored geohash
+ * prefix), not a geohash range scan. Equality does not consume Firestore's
+ * single-range-field budget, so orderBy(createdAt) and limit run server-side.
+ * That is what makes newest-first ordering an unconditional guarantee rather
+ * than one contingent on fetching every candidate.
+ *
+ * Measured against the live project with explain({ analyze: true }):
+ * readOperations equals the query limit exactly (30 for limit 30, 90 for
+ * limit 90) across a 10-cell IN query — the limit applies to the merged
+ * stream, not per subquery. Cursor pagination via startAfter returns the true
+ * global newest-N in exact order with no repeats or gaps.
+ *
+ * Distance uses geofire-common so the exact-distance filter and the cells it
+ * filters come from one implementation. Verified bit-identical to the
+ * haversine the phase 0 baseline was measured with.
  */
 
-import {
-  distanceBetween,
-  geohashForLocation,
-  geohashQueryBounds,
-} from 'geofire-common'
-
-import { CANDIDATE_SAFETY_LIMIT } from './constants'
+import { distanceBetween, geohashForLocation } from 'geofire-common'
 
 export { geohashForLocation }
 
+/** Firestore caps the value list of an `in` filter. */
+export const FIRESTORE_IN_LIMIT = 30
+
+/**
+ * Geohash prefix lengths that exist as stored, indexed fields:
+ * location.geohash5 and location.geohash4. Ordered finest to coarsest.
+ *
+ * Finer is cheaper per result (tighter cells mean less over-fetch) but needs
+ * more cells to cover the same circle. The ladder picks the finest precision
+ * whose cell count fits under FIRESTORE_IN_LIMIT.
+ */
+export const QUERYABLE_PRECISIONS = [5, 4]
+
+/** Approximate geohash cell dimensions in km, [lat, lng], by prefix length. */
+const CELL_KM = {
+  3: [156, 156],
+  4: [19.5, 39.1],
+  5: [4.89, 4.89],
+  6: [0.61, 1.22],
+}
+
 /**
  * Great-circle distance in kilometres.
- * @returns {number}
  */
 export function distanceKm(lat1, lng1, lat2, lng2) {
   return distanceBetween([lat1, lng1], [lat2, lng2])
@@ -28,10 +54,6 @@ export function distanceKm(lat1, lng1, lat2, lng2) {
  * Strict radius test. Unlike v1's isWithinRadius, a missing or zero coordinate
  * is NOT treated as "in radius" — v1 returned true in that case, which would
  * silently admit uncoordinated documents into a proximity-filtered feed.
- * @param {{lat:number,lng:number}} center
- * @param {{lat:number,lng:number}} point
- * @param {number} radiusKm
- * @returns {boolean}
  */
 export function isWithinRadius(center, point, radiusKm) {
   if (!Number.isFinite(center?.lat) || !Number.isFinite(center?.lng)) return false
@@ -40,46 +62,90 @@ export function isWithinRadius(center, point, radiusKm) {
 }
 
 /**
- * Geohash range bounds covering a circle. Each bound is a [start, end] pair to
- * be used as a Firestore range query on location.geohash.
+ * Every geohash cell of the given prefix length that intersects the circle.
  *
- * Bounds over-cover the circle by construction — they are rectangles in
- * geohash space, not a circle — so callers MUST apply isWithinRadius to the
- * merged results. That exact filter is what delivers the precision property.
+ * Samples the disc on a grid finer than the cell size and then walks the
+ * perimeter, so a cell the circle merely clips is not missed.
  *
  * @param {{lat:number,lng:number}} center
  * @param {number} radiusKm
- * @returns {Array<[string,string]>} typically 4-9 bounds
+ * @param {number} precision
+ * @returns {string[]}
  */
-export function boundsForRadius(center, radiusKm) {
-  return geohashQueryBounds([center.lat, center.lng], radiusKm * 1000)
+export function cellsAtPrecision(center, radiusKm, precision) {
+  const step = Math.min(...CELL_KM[precision]) / 4
+  const toLat = (km) => km / 111
+  const toLng = (km, lat) => km / (111 * Math.cos((lat * Math.PI) / 180))
+  const cells = new Set()
+
+  for (let dy = -radiusKm; dy <= radiusKm; dy += step) {
+    for (let dx = -radiusKm; dx <= radiusKm; dx += step) {
+      if (dx * dx + dy * dy > radiusKm * radiusKm) continue
+      cells.add(
+        geohashForLocation([
+          center.lat + toLat(dy),
+          center.lng + toLng(dx, center.lat),
+        ]).slice(0, precision)
+      )
+    }
+  }
+  for (let a = 0; a < 360; a += 1) {
+    const r = (a * Math.PI) / 180
+    cells.add(
+      geohashForLocation([
+        center.lat + toLat(radiusKm * Math.sin(r)),
+        center.lng + toLng(radiusKm * Math.cos(r), center.lat),
+      ]).slice(0, precision)
+    )
+  }
+  return [...cells]
 }
 
 /**
- * Per-bound fetch limit derived from the global safety ceiling.
+ * Picks the query cells for a circle, choosing the finest stored precision
+ * whose cell count fits inside Firestore's IN limit.
  *
- * The ordering guarantee depends on fetching the candidate set COMPLETELY: a
- * geohash range query orders by geohash, which is arbitrary with respect to
- * date, so a partial fetch returns an arbitrary subset rather than the newest
- * ones. Raising the limit does not converge on the newest — it just returns
- * more of an arbitrary subset. The only way to sort honestly by date is to
- * hold every candidate.
+ * FALLBACK POLICY, decided deliberately rather than discovered in production:
  *
- * So the limit exists purely as a circuit breaker. If it is hit, the set was
- * not fetched completely and the caller must degrade the ordering claim rather
- * than present an approximate order as an exact one.
+ *   1. Coarsen the precision. A coarser prefix needs strictly fewer cells, so
+ *      it keeps the query as ONE `in` filter and the ordering guarantee stays
+ *      intact. The cost is more over-fetch, meaning more reads per displayed
+ *      result — it degrades cost, never correctness.
  *
- * PROVISIONAL. This helper and CANDIDATE_SAFETY_LIMIT belong to the
- * fetch-all-candidates query shape. Measurement against the seeded data shows
- * geohash range bounds over-cover badly at small radii — a 5km query in Delhi
- * sweeps 1121 documents to find 135 — so the fetch-all approach may be
- * replaced before the feed is built. Do not depend on this yet.
+ *   2. Never split into sequential IN batches. Firestore would apply the limit
+ *      per batch, so merging batches client-side reintroduces exactly the
+ *      partial-fetch problem that range scans had: an arbitrary subset rather
+ *      than the newest.
  *
- * @param {number} boundCount
- * @returns {number}
+ *   3. Never silently shrink the radius. That answers a question the user did
+ *      not ask. If no stored precision fits, throw and let the caller decide.
+ *
+ * Case 3 is unreachable for the two supported radii. Sampled over 500
+ * positions across India, including inside the dense city discs, the maximum
+ * cell count was 12 at 5km/precision 5 and 10 at 25km/precision 4, against a
+ * ceiling of 30. Precision 3 is therefore not stored or indexed — it would be
+ * dead weight. If a future radius option changes that, add geohash3 and its
+ * composite index before extending QUERYABLE_PRECISIONS.
+ *
+ * @param {{lat:number,lng:number}} center
+ * @param {number} radiusKm
+ * @returns {{cells:string[], precision:number, field:string}}
  */
-export function perBoundLimit(boundCount) {
-  return Math.max(1, Math.ceil(CANDIDATE_SAFETY_LIMIT / Math.max(1, boundCount)))
+export function cellsForRadius(center, radiusKm) {
+  for (const precision of QUERYABLE_PRECISIONS) {
+    const cells = cellsAtPrecision(center, radiusKm, precision)
+    if (cells.length <= FIRESTORE_IN_LIMIT) {
+      return { cells, precision, field: `location.geohash${precision}` }
+    }
+  }
+  const coarsest = QUERYABLE_PRECISIONS[QUERYABLE_PRECISIONS.length - 1]
+  throw new Error(
+    `No stored geohash precision covers a ${radiusKm}km radius within ` +
+      `Firestore IN limit of ${FIRESTORE_IN_LIMIT} cells ` +
+      `(precision ${coarsest} needed ` +
+      `${cellsAtPrecision(center, radiusKm, coarsest).length}). ` +
+      'Reduce the radius or add a coarser stored geohash prefix.'
+  )
 }
 
 /**
